@@ -69,10 +69,13 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPixmap>
 #include <QPainter>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QShortcut>
 #include <QScrollBar>
 #include <QStatusBar>
@@ -1893,7 +1896,7 @@ void MainWindow::setupClassicLayout()
     m_classicTabs = new QTabWidget(central);
     centralLayout->addWidget(m_classicTabs, 1);
 
-    // --- Update Notes tab: every feed entry in one continuously scrolling page ---
+    // --- Update Notes tab: O's Minecraft patch-notes page, one scrolling view ---
     m_newsPage = new QWidget(m_classicTabs);
     auto* newsLayout = new QVBoxLayout(m_newsPage);
     newsLayout->setContentsMargins(0, 0, 0, 0);
@@ -1903,9 +1906,7 @@ void MainWindow::setupClassicLayout()
     m_newsBrowser->setOpenExternalLinks(true);
     m_newsBrowser->setReadOnly(true);
     // Baked-in stone tile (:/classic/notesbackground). Transparent base lets
-    // the painted tiles show through; O's light periwinkle links via palette
-    // + document stylesheet (both needed — the HTML parser resolves anchor
-    // colors independently of the widget palette).
+    // the painted tiles show through.
     notesBrowser->setStoneTile(QPixmap(":/classic/notesbackground"));
     // Document-level rules: transparent body + O's grayish body text pinned
     // (not the system Text color, which varies with light/dark OS themes) +
@@ -2061,7 +2062,7 @@ void MainWindow::setupClassicLayout()
     refreshProfileCombo();
     refreshClassicAccount();
     refreshClassicStatus();
-    refreshNewsTab();
+    loadClassicNews();
 }
 
 void MainWindow::refreshProfileCombo()
@@ -2160,30 +2161,87 @@ void MainWindow::refreshClassicStatus()
     }
 }
 
+void MainWindow::loadClassicNews()
+{
+    if (m_classicNewsReply)
+        return;  // already loading
+    m_classicNewsError.clear();
+
+    // OLauncher's Update Notes tab is a WebView on this page (a static digest
+    // of the official Minecraft release notes).
+    QNetworkRequest request{ QUrl(QStringLiteral("https://olauncher.github.io/news")) };
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    m_classicNewsReply = APPLICATION->network()->get(request);
+    connect(m_classicNewsReply, &QNetworkReply::finished, this, &MainWindow::classicNewsFinished);
+    refreshNewsTab();
+}
+
+void MainWindow::classicNewsFinished()
+{
+    QNetworkReply* reply = m_classicNewsReply;
+    m_classicNewsReply = nullptr;
+    if (!reply)
+        return;
+    reply->deleteLater();
+
+    if (reply->error() != QNetworkReply::NoError) {
+        m_classicNewsError = reply->errorString();
+        refreshNewsTab();
+        return;
+    }
+
+    const QString page = QString::fromUtf8(reply->readAll());
+    // The page is generated HTML: one <div> per post, with an <h3> title link
+    // and a <div class="content"> body. Keep only Minecraft posts (the page
+    // also carries OLauncher announcements) and drop the surrounding chrome.
+    static const QRegularExpression postRe(
+        QStringLiteral(R"REGEX(<h3><a href="([^"]+)">([^<]*)</a></h3>\s*<div class="content">(.*?)</div>)REGEX"),
+        QRegularExpression::DotMatchesEverythingOption);
+
+    QString html;
+    auto matches = postRe.globalMatch(page);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        const QString title = match.captured(2);
+        if (!title.startsWith(QStringLiteral("Minecraft")))
+            continue;
+        QString link = match.captured(1);
+        if (link.startsWith('/'))
+            link.prepend(QStringLiteral("https://olauncher.github.io"));
+        QString content = match.captured(3);
+        // Embedded post links may be site-relative too.
+        content.replace(QRegularExpression(QStringLiteral(R"REGEX((href|src)="/)REGEX")),
+                        QStringLiteral("\\1=\"https://olauncher.github.io/"));
+        html += QStringLiteral("<h2><a href=\"%1\">%2</a></h2>").arg(link.toHtmlEscaped(), title);
+        html += content;
+        html += QStringLiteral("<br><br>");
+    }
+
+    if (html.isEmpty()) {
+        m_classicNewsError = tr("Could not read the Minecraft news page.");
+    } else {
+        m_classicNewsHtml = html;
+        m_classicNewsShown = false;
+    }
+    refreshNewsTab();
+}
+
 void MainWindow::refreshNewsTab()
 {
-    if (!m_newsBrowser || !m_newsChecker)
+    if (!m_newsBrowser)
         return;
-    // NOTE: feed comes from BuildConfig.NEWS_RSS_URL
-    // (CMake cache Launcher_NEWS_RSS_URL, default
-    // https://prismlauncher.org/feed/feed.xml, Atom <entry> list).
-    // To show O-style MC patch notes instead, point that CMake var at an
-    // Atom feed with the same <entry>/<title>/<content>/<id> shape —
-    // e.g. a converter over https://ragedmeteor1837.github.io/mcnews/news/.
-    // No code change needed: NewsChecker parses any such feed.
-    const auto entries = m_newsChecker->getNewsEntries();
-    if (!entries.isEmpty()) {
-        QString html;
-        for (const auto& entry : entries) {
-            html += QString("<h2><a href=\"%1\">%2</a></h2>").arg(entry->link, entry->title.toHtmlEscaped());
-            html += entry->content;
-            html += "<br><br>";
+    if (!m_classicNewsHtml.isEmpty()) {
+        // Re-render only once: the Prism RSS feed finishing (hidden toolbar)
+        // also calls this and must not yank the reader back to the top.
+        if (!m_classicNewsShown) {
+            m_newsBrowser->setHtml(m_classicNewsHtml);
+            m_classicNewsShown = true;
         }
-        m_newsBrowser->setHtml(html);
-    } else if (!m_newsChecker->isLoadingNews()) {
-        QString err = m_newsChecker->getLastLoadErrorMsg();
-        m_newsBrowser->setPlainText(err.isEmpty() ? tr("No news available.") : err);
-    } else {
+    } else if (m_classicNewsReply) {
         m_newsBrowser->setPlainText(tr("Loading news..."));
+    } else if (!m_classicNewsError.isEmpty()) {
+        m_newsBrowser->setPlainText(tr("Failed to load news:\n%1").arg(m_classicNewsError));
+    } else {
+        m_newsBrowser->setPlainText(tr("No news available."));
     }
 }

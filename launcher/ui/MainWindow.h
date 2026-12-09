@@ -51,6 +51,7 @@
 class LaunchController;
 class NewsChecker;
 class NewsEntry;
+class QNetworkReply;
 class QToolButton;
 class InstanceProxyModel;
 class LabeledToolButton;
@@ -230,6 +231,11 @@ class MainWindow : public QMainWindow {
     void refreshClassicAccount();
     void refreshClassicStatus();
     void refreshNewsTab();
+    // Classic fork: Update Notes shows the same Minecraft patch-notes page as
+    // OLauncher (a static digest of the official release notes), not Prism's
+    // own RSS feed.
+    void loadClassicNews();
+    void classicNewsFinished();
 
    private:
     void retranslateUi();
@@ -275,6 +281,12 @@ class MainWindow : public QMainWindow {
     QLabel* m_welcomeLabel = nullptr;
     QLabel* m_versionLabel = nullptr;
     bool m_updatingProfiles = false;
+
+    // Update Notes page fetch state (see loadClassicNews()).
+    QNetworkReply* m_classicNewsReply = nullptr;
+    QString m_classicNewsHtml;
+    QString m_classicNewsError;
+    bool m_classicNewsShown = false;
 
     unique_qobject_ptr<NewsChecker> m_newsChecker;
 
